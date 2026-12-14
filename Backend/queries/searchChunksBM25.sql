@@ -1,5 +1,5 @@
 
-WITH ranked_chunks AS (
+WITH top_chunks AS (
     SELECT
         dc.id,
         d.filename AS document_name,
@@ -8,11 +8,10 @@ WITH ranked_chunks AS (
         dc.chunk_index,
         dc.chunk_text,
 
-        paradedb.score(dc.id) AS bm25_score,
-
-        ROW_NUMBER() OVER (
-            ORDER BY paradedb.score(dc.id) DESC
-        ) AS bm25_rank
+        dc.chunk_text_tsv <@> to_bm25query(
+            to_tsvector('english', $3),
+            'document_chunks_bm25_idx'::regclass
+        ) AS bm25_score
 
     FROM document_chunks dc
 
@@ -28,10 +27,16 @@ WITH ranked_chunks AS (
     WHERE cd.conversation_id = $1
       AND c.user_id = $2
       AND d.user_id = $2
-      AND dc.chunk_text @@@ $3
+
+    ORDER BY bm25_score ASC
+    LIMIT 10
 )
 
-SELECT *
-FROM ranked_chunks
-ORDER BY bm25_rank
-LIMIT 10;
+SELECT
+    *,
+    ROW_NUMBER() OVER (
+        ORDER BY bm25_score ASC
+    ) AS bm25_rank
+
+FROM top_chunks
+ORDER BY bm25_rank;

@@ -98,7 +98,10 @@ router.post("/login", async (req, res) => {
 
     // Compare submitted password with stored hash
     const isPasswordValid = await bcrypt.compare(password, user.password_hash);
-
+    console.log("Login diagnostic:", {
+      userFound: !!user,
+      passwordValid: isPasswordValid,
+    });
     if (!isPasswordValid) {
       return res.status(401).json({
         error: "Invalid email or password",

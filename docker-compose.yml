@@ -9,9 +9,7 @@ services:
       - "3001:3000"
     env_file:
       - ./Backend/.env.docker
-    depends_on:
-      db:
-       condition: service_healthy
+
 
   db:
     ports:

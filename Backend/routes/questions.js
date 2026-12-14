@@ -336,13 +336,11 @@ router.post("/", async (req, res) => {
       await citationClient.query("BEGIN");
 
       // Save citations
-
-      // Save citations
-      if (selectedChunks.length > 0) {
+      if (rerankedChunks.length > 0) {
         const values = [];
         const placeholders = [];
 
-        selectedChunks.forEach((row, index) => {
+        rerankedChunks.forEach((row, index) => {
           const offset = index * 3;
 
           placeholders.push(`($${offset + 1}, $${offset + 2}, $${offset + 3})`);
