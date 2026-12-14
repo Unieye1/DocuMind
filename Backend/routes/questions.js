@@ -17,6 +17,11 @@ const searchChunksQuery = fs.readFileSync(
   "utf8",
 );
 
+const searchChunksBM25Query = fs.readFileSync(
+  path.join(__dirname, "../queries/searchChunksBM25.sql"),
+  "utf8",
+);
+
 router.post("/", async (req, res) => {
   let currentStage = "initialization";
   let assistantMessageId;
@@ -157,19 +162,126 @@ router.post("/", async (req, res) => {
 
     currentStage = "retrieval";
     const retrievalStart = performance.now();
-    const result = await pool.query(searchChunksQuery, [
-      JSON.stringify(embedding),
-      conversationId,
-      req.session.userId,
+    const [vectorResult, bm25Result] = await Promise.all([
+      pool.query(searchChunksQuery, [
+        JSON.stringify(embedding),
+        conversationId,
+        req.session.userId,
+      ]),
+
+      pool.query(searchChunksBM25Query, [
+        conversationId,
+        req.session.userId,
+        question,
+      ]),
     ]);
     const retrievalTime = performance.now() - retrievalStart;
 
-    currentStage = "context mapping";
+    currentStage = "RRF fusion";
     const mappingStart = performance.now();
-    const context = result.rows
+
+    const RRF_K = 60;
+    const candidates = new Map();
+
+    // Add vector search rankings
+    for (const row of vectorResult.rows) {
+      const score = 1 / (RRF_K + Number(row.vector_rank));
+
+      candidates.set(String(row.id), {
+        ...row,
+        rrfScore: score,
+      });
+    }
+
+    // Add BM25 rankings
+    for (const row of bm25Result.rows) {
+      const id = String(row.id);
+      const score = 1 / (RRF_K + Number(row.bm25_rank));
+
+      const existing = candidates.get(id);
+
+      if (existing) {
+        existing.rrfScore += score;
+        existing.bm25_rank = row.bm25_rank;
+        existing.bm25_score = row.bm25_score;
+      } else {
+        candidates.set(id, {
+          ...row,
+          rrfScore: score,
+        });
+      }
+    }
+
+    // Sort by combined RRF score
+    const fusedResults = [...candidates.values()].sort(
+      (a, b) => b.rrfScore - a.rrfScore,
+    );
+
+    // Temporarily use the top 10 fused chunks
+    const selectedChunks = fusedResults.slice(0, 10);
+
+    const mappingTime = performance.now() - mappingStart;
+
+    // Rerank the top 10 RRF candidates using Python
+    const rerankingStart = performance.now();
+
+    const rerankResponse = await fetch(
+      `${process.env.RERANKER_URL || "http://host.docker.internal:8000"}/rerank`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          query: question,
+          chunks: selectedChunks.map((row) => row.chunk_text),
+          top_k: 5,
+        }),
+      },
+    );
+
+    if (!rerankResponse.ok) {
+      throw new Error(
+        `Reranker failed: ${rerankResponse.status} ${await rerankResponse.text()}`,
+      );
+    }
+
+    const rerankData = await rerankResponse.json();
+
+    // Preserve original database metadata
+    const rowsByChunkText = new Map();
+
+    for (const row of selectedChunks) {
+      const text = row.chunk_text;
+
+      if (!rowsByChunkText.has(text)) {
+        rowsByChunkText.set(text, []);
+      }
+
+      rowsByChunkText.get(text).push(row);
+    }
+
+    // Restore original rows in the reranker's order
+    const rerankedChunks = rerankData.results.map((result) => {
+      const originalRows = rowsByChunkText.get(result.chunk);
+      const original = originalRows?.shift();
+
+      if (!original) {
+        throw new Error("Could not match reranked chunk to original row");
+      }
+
+      return {
+        ...original,
+        rerankScore: result.score,
+      };
+    });
+
+    const rerankingTime = performance.now() - rerankingStart;
+
+    // Construct context using reranked chunks
+    const context = rerankedChunks
       .map((row, index) => `Source ${index + 1}:\n${row.chunk_text}`)
       .join("\n\n");
-    const mappingTime = performance.now() - mappingStart;
 
     if (!context) {
       await pool.query(
@@ -224,22 +336,24 @@ router.post("/", async (req, res) => {
       await citationClient.query("BEGIN");
 
       // Save citations
-      if (result.rows.length > 0) {
+
+      // Save citations
+      if (selectedChunks.length > 0) {
         const values = [];
         const placeholders = [];
 
-        result.rows.forEach((row, index) => {
+        selectedChunks.forEach((row, index) => {
           const offset = index * 3;
 
           placeholders.push(`($${offset + 1}, $${offset + 2}, $${offset + 3})`);
 
-          values.push(assistantMessageId, row.id, row.distance);
+          values.push(assistantMessageId, row.id, row.distance ?? null);
         });
 
         await citationClient.query(
           `INSERT INTO message_sources (message_id, chunk_id, distance)
-       VALUES ${placeholders.join(", ")}
-       ON CONFLICT (message_id, chunk_id) DO NOTHING`,
+           VALUES ${placeholders.join(", ")}
+           ON CONFLICT (message_id, chunk_id) DO NOTHING`,
           values,
         );
       }
@@ -247,10 +361,10 @@ router.post("/", async (req, res) => {
       // Save answer and mark assistant message completed
       await citationClient.query(
         `UPDATE messages
-   SET content = $1,
-       status = $2
-   WHERE id = $3
-   AND conversation_id = $4`,
+         SET content = $1,
+         status = $2
+         WHERE id = $3
+         AND conversation_id = $4`,
         [answer, "completed", assistantMessageId, conversationId],
       );
 
@@ -273,11 +387,16 @@ router.post("/", async (req, res) => {
       embeddingTime,
       retrievalTime,
       mappingTime,
+      rerankingTime,
       llmTime,
       totalTime,
 
-      sources: result.rows.map((row) => ({
+      sources: rerankedChunks.map((row) => ({
         id: row.id,
+        vectorRank: row.vector_rank,
+        bm25Rank: row.bm25_rank,
+        rrfScore: row.rrfScore,
+        rerankScore: row.rerankScore,
         documentId: row.document_id,
         documentName: row.document_name,
         pageNumber: row.page_number,

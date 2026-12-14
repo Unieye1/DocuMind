@@ -1,3 +1,4 @@
+
 WITH ranked_chunks AS (
     SELECT
         dc.id,
@@ -9,9 +10,8 @@ WITH ranked_chunks AS (
         dc.embedding <=> $1::halfvec AS distance,
 
         ROW_NUMBER() OVER (
-            PARTITION BY dc.document_id
             ORDER BY dc.embedding <=> $1::halfvec
-        ) AS rank
+        ) AS vector_rank
 
     FROM document_chunks dc
 
@@ -31,5 +31,5 @@ WITH ranked_chunks AS (
 
 SELECT *
 FROM ranked_chunks
-WHERE rank <= 5
-ORDER BY distance ASC;
+ORDER BY vector_rank
+LIMIT 10;

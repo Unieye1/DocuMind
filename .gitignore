@@ -1,10 +1,20 @@
 # Dependencies
 node_modules/
 
-# Environment variables and secrets
+# Environment variables
 .env
 .env.*
 !.env.example
+!.env.db.example
+!.env.docker.example
+
+# Database backups
+documind-backup.sql
+
+# Python
+.venv/
+__pycache__/
+*.pyc
 
 # Build files
 dist/

@@ -14,8 +14,11 @@ services:
        condition: service_healthy
 
   db:
-    image: pgvector/pgvector:pg18
+    ports:
+      - "5433:5432"
+    image: paradedb/paradedb:0.28.0-pg18
     container_name: documind-db
+    command: ["postgres", "-c", "shared_preload_libraries=pg_search"]
     env_file:
       - ./Backend/.env.db
     volumes:
